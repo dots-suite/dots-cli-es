@@ -7,7 +7,8 @@ dots-es-cli [--config local|staging|prod] index [--collections id1,id2]
 ## What a run does
 
 1. **Build the ThunderDots graph.** `ThunderDots` is instantiated with the configured `DTS_URL` and
-   `TARGET_COLLECTION`, then `fetch()` walks the whole tree in one pass. Its `results()` give
+   a walk root — the [targeted branch's root](#targeted-indexing) when `--collections` is given,
+   `TARGET_COLLECTION` otherwise — then `fetch()` walks that subtree in one pass. Its `results()` give
    `collection_results` and `resource_results`; `to_elastic_documents()` additionally yields the
    `temporal` block of each resource.
 2. **Crawl from memory.** The crawler resolves each collection and resource from the dictionaries
@@ -61,7 +62,29 @@ the same `build_filtered_temporal_metadata()`.
 
 | Option | Default | Effect |
 |---|---|---|
-| `--collections` / `-c` | *none* | Comma-separated collection ids, **case-sensitive** (`ENCPOS`, not `encpos`). Restricts the crawl; without it, the whole tree under `TARGET_COLLECTION` is walked. The documents already indexed for these collections are **purged** before indexing (step 4). |
+| `--collections` / `-c` | *none* | Comma-separated collection ids, **case-sensitive** (`ENCPOS`, not `encpos`). Without it, the whole tree under `TARGET_COLLECTION` is walked. With it, the [walk itself is reduced](#targeted-indexing) to the targeted branch. The documents already indexed for these collections are **purged** before indexing (step 4). |
+
+## Targeted indexing
+
+`--collections` reduces the walk itself, not just the indexing. Instead of crawling the whole tree
+from `TARGET_COLLECTION`, the CLI resolves a **walk root** — the highest ancestor shared by the
+targeted collections that stays strictly below the root — and ThunderDots fetches only that subtree:
+
+- a single target starts the walk at its **parent** (the shallowest point below the root from which
+  it is reachable); a target that is a direct child of the root is its own walk root;
+- several targets on the same branch share their common ancestor below the root;
+- two targets on **distinct branches** under the root share no ancestor below the root, so the walk
+  falls back to `TARGET_COLLECTION` — a full walk. This is the planned fallback, and the only case
+  where `--collections` does not reduce the fetch.
+
+The ancestors of the walk root are still part of every document: the walk root's ancestry is
+resolved, and that chain — with each ancestor's position among its parent's members — is passed to the
+crawl as its starting context. The `path`, `path_ids`, `corpus_order` and `collection_facets` of a
+targeted run are therefore identical to those of a full run, as if the crawl had descended from the
+root.
+
+A collection id unknown to the DTS has no place in the tree: it is reported and skipped, and the
+remaining targets are still indexed.
 
 ## Examples
 
@@ -83,14 +106,17 @@ Two sources are merged into a single case-insensitive exclusion set:
 - `ADDITIONAL_EXCLUDED_COLLECTIONS` from the [YAML file](configuration.md);
 - every `excludeCollectionIds` entry found in the `*.conf.json` files under `CUSTOM_SETTINGS_PATH`.
 
-The end-of-crawl summary reports how many collections were skipped this way.
+The merged set is passed to ThunderDots as `excluded_ids`: an excluded collection is not walked, and
+never appears in the graph. The end-of-crawl summary reports how many collections were skipped this
+way.
 
 ## Residual direct DTS calls
 
 ThunderDots covers the corpus walk, but a few HTTP calls to the DTS endpoint remain:
 
 - resolving the root collection and its title at the start of the run;
-- rebuilding the parent chain when `--collections` is used.
+- resolving the [walk root](#targeted-indexing) when `--collections` is used: the parent chain of
+  each targeted collection and its ancestors' member lists (for their positions).
 
 They are the reason `DTS_URL` must stay reachable even though the graph is prefetched.
 
