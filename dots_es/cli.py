@@ -2142,6 +2142,30 @@ async def fetch_walk_root(
     return prefix[-1] if prefix else root_collection_id
 
 
+def walk_root_context(chain: list[str], chain_label: list[str], positions: dict[str, int]) -> dict:
+    """
+    Context the crawl needs to start at `chain[-1]` as if it descended from `chain[0]`.
+
+    `chain_label` holds the titles root -> walk root; `positions` the rank of each
+    child among its parent members. The parent path/metadata is that of `chain[-2]`,
+    whose corpus order is built like extract_metadata builds it: the root crawled at
+    position 1, then each intermediate ancestor at its own rank.
+    """
+    parent_path = " > ".join(chain_label[:-1]) or None
+
+    return {
+        "parent_id": chain[-2],
+        "parent_path": parent_path,
+        "parent_path_ids": chain[:-1],
+        "parent_corpus_order": "/".join(
+            [corpus_order_segment(1)]
+            + [corpus_order_segment(positions[cid]) for cid in chain[1:-1]]
+        )
+        or None,
+        "position": positions[chain[-1]],
+    }
+
+
 async def resource_worker(
     queue: asyncio.Queue,
     app,
@@ -2580,7 +2604,7 @@ async def crawl_branch(app, chain: list[str], chain_label: list[str], target_col
                             )
 
 
-async def crawl_collection(app, collection_id: str, target_collections: set | None = None, parent_id=None, parent_path=None, parent_path_ids=None):
+async def crawl_collection(app, collection_id: str, target_collections: set | None = None, parent_id=None, parent_path=None, parent_path_ids=None, parent_corpus_order=None, position=1):
     """
     Entry point to crawl collections.
     Handles full tree or only branches leading to target_collections.
@@ -2630,9 +2654,26 @@ async def crawl_collection(app, collection_id: str, target_collections: set | No
             build_parent_chain(app, coll, stop_at=root_collection_id, stop_at_name=root_collection_name, client=client, cache=cache)
             for coll in targets
         ))
+        # The walk started below the root, so the crawl starts at the walk root:
+        # drop the ancestors listed by parent_path_ids, whose context is passed down.
+        offset = len(parent_path_ids or [])
         for chain, chain_label in reachable_chains(app, targets, chains, root_collection_id):
-            parent_id = chain[-2]
-            tasks.append(crawl_branch(app, chain, chain_label, target_collections, visited, semaphore, resource_queue, parent_id, parent_path, parent_path_ids))
+            tasks.append(
+                crawl_branch(
+                    app=app,
+                    chain=chain[offset:],
+                    chain_label=chain_label[offset:],
+                    target_collections=target_collections,
+                    visited=visited,
+                    semaphore=semaphore,
+                    resource_queue=resource_queue,
+                    parent_id=parent_id,
+                    parent_path=parent_path,
+                    parent_path_ids=parent_path_ids,
+                    parent_corpus_order=parent_corpus_order,
+                    position=position,
+                )
+            )
         await asyncio.gather(*tasks)
 
     else:
@@ -2782,6 +2823,14 @@ async def dotsplorer(app, collections):
         # A targeted indexing only walks the branch leading to its targets: walking
         # the whole corpus from the root wastes the fetch and returns collections
         # the crawl will ignore anyway.
+        # Context the crawl starts from: the target collection itself, see walk_root_context
+        walk_context = {
+            "parent_id": None,
+            "parent_path": None,
+            "parent_path_ids": None,
+            "parent_corpus_order": None,
+            "position": 1,
+        }
         async with httpx.AsyncClient(timeout=30.0) as walk_client:
             walk_root = await fetch_walk_root(
                 app,
@@ -2790,6 +2839,46 @@ async def dotsplorer(app, collections):
                 client=walk_client,
                 cache={},
             )
+
+            # A walk started below the root never crawls the ancestors of the walk
+            # root: the crawl receives them as its starting context, as if it had
+            # descended from the root, so paths and corpus order stay identical.
+            if walk_root.lower() != root_collection_id.lower():
+                chain, chain_label = await build_parent_chain(
+                    app,
+                    walk_root,
+                    stop_at=root_collection_id,
+                    stop_at_name=app.config["TARGET_COLLECTION_NAME"],
+                    client=walk_client,
+                    cache={},
+                )
+                if len(chain) < 2 or chain[0] != root_collection_id:
+                    print(f"⚠️ Parent chain of {walk_root} does not reach {root_collection_id}")
+                    report_collection_exception(
+                        app,
+                        walk_root,
+                        LookupError(f"parent chain does not reach {root_collection_id}"),
+                        context="walk_root_parent_chain_not_found",
+                    )
+                    walk_root = root_collection_id
+                else:
+                    positions = await fetch_ancestor_positions(
+                        app, chain, client=walk_client, cache={}
+                    )
+                    first_missing = next(
+                        (cid for cid in chain[1:] if cid not in positions), None
+                    )
+                    if first_missing:
+                        print(f"⚠️ Position of {first_missing} in its parent is unknown")
+                        report_collection_exception(
+                            app,
+                            first_missing,
+                            LookupError("ancestor position not found"),
+                            context="walk_root_position_not_found",
+                        )
+                        walk_root = root_collection_id
+                    else:
+                        walk_context = walk_root_context(chain, chain_label, positions)
         if walk_root != root_collection_id:
             print(
                 f"ThunderDots walk limited to {walk_root} "
@@ -2847,7 +2936,8 @@ async def dotsplorer(app, collections):
         await crawl_collection(
             app=app,
             collection_id=root_collection_id,
-            target_collections=target_collections
+            target_collections=target_collections,
+            **walk_context
         )
         # ─────────────────────────────
         # Résumé de fin d’indexation

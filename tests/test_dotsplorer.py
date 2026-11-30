@@ -47,7 +47,15 @@ def run_dotsplorer(
         collected["walk_root_args"] = (list(collection_ids), root_id)
         return walk_root
 
-    async def fake_crawl_collection(app, collection_id, target_collections=None):
+    async def fake_build_parent_chain(app, collection_id, **kwargs):
+        return [[ROOT, collection_id], [ROOT_NAME, collection_id]]
+
+    async def fake_fetch_ancestor_positions(app, chain, *, client, cache):
+        return {chain[-1]: 1}
+
+    async def fake_crawl_collection(
+        app, collection_id, target_collections=None, **context
+    ):
         collected["crawl_args"] = (collection_id, target_collections)
 
     def fake_report_collection_exception(app, collection_id, error, context):
@@ -64,6 +72,8 @@ def run_dotsplorer(
     monkeypatch.setattr(thunderdots, "ThunderDots", make_fake_thunderdots)
     monkeypatch.setattr(cli, "fetch_collection", fake_fetch_collection)
     monkeypatch.setattr(cli, "fetch_walk_root", fake_fetch_walk_root)
+    monkeypatch.setattr(cli, "build_parent_chain", fake_build_parent_chain)
+    monkeypatch.setattr(cli, "fetch_ancestor_positions", fake_fetch_ancestor_positions)
     monkeypatch.setattr(cli, "crawl_collection", fake_crawl_collection)
     monkeypatch.setattr(
         cli, "report_collection_exception", fake_report_collection_exception
