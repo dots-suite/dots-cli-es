@@ -3,6 +3,7 @@ import pprint
 import re
 import os
 import csv
+import itertools
 from datetime import datetime, timezone
 import time
 from functools import lru_cache
@@ -2006,6 +2007,59 @@ async def build_parent_chain(
     return [chain, chain_label]
 
 
+# Prefix that keeps this cache apart from get_parent_collection's per-id entries
+ANCESTOR_MEMBERS_CACHE_PREFIX = "members:"
+
+
+async def get_collection_members(app, collection_id, client=None, cache=None) -> list[dict] | None:
+    """
+    Fetch the `member` list of a collection from the DTS API.
+
+    Memoizes in `cache` under a prefixed key, because get_parent_collection
+    stores a breadcrumb under the bare collection id. Returns None on error
+    (also cached, so a failing ancestor is requested once).
+    """
+    dts_url = app.config["DTS_URL"]
+    client = client or httpx.AsyncClient(timeout=30.0)
+    key = ANCESTOR_MEMBERS_CACHE_PREFIX + collection_id
+    if cache is not None and key in cache:
+        return cache[key]
+
+    try:
+        response = await client.get(f"{dts_url}/collection", params={"id": collection_id})
+        response.raise_for_status()
+        members = response.json().get("member") or []
+    except Exception as e:
+        print(f"⚠️ Error fetching members of collection {collection_id}: {e}")
+        report_collection_exception(app, collection_id, e, context="ancestor_members_http_error")
+        members = None
+
+    if cache is not None:
+        cache[key] = members
+    return members
+
+
+async def fetch_ancestor_positions(app, chain: list[str], *, client, cache) -> dict[str, int]:
+    """
+    Position of each collection of `chain` (root -> target) among its parent's members.
+
+    Returns {child_id: position}, position being the 1-based index of child_id
+    in its parent's `member` list. A member absent from a parent, or a parent
+    whose members cannot be fetched, is left out rather than raising.
+    """
+    positions = {}
+
+    for parent_id, child_id in itertools.pairwise(chain):
+        members = await get_collection_members(app, parent_id, client=client, cache=cache)
+
+        for position, member in enumerate(members or [], start=1):
+            if isinstance(member, dict) and member.get("@id") == child_id:
+                positions[child_id] = position
+                break
+
+    return positions
+
+
 def reachable_chains(app, targets, chains, root_collection_id):
     """
     Keep the parent chains of the targeted collections that reach the root.
@@ -2026,6 +2080,63 @@ def reachable_chains(app, targets, chains, root_collection_id):
         reachable.append((chain, chain_label))
 
     return reachable
+
+
+async def fetch_walk_root(
+    app,
+    collection_ids: list[str],
+    root_collection_id: str,
+    *,
+    client: httpx.AsyncClient,
+    cache: dict,
+) -> str:
+    """
+    Return the highest ancestor shared by the targeted collections, strictly below
+    `root_collection_id`, so that a targeted indexing walks only the relevant subtree.
+
+    Targets unknown to the DTS are reported and skipped. Falls back to
+    `root_collection_id` when no target is left or when the shared ancestor cannot be
+    determined, which keeps the full walk correct.
+    """
+    if not collection_ids:
+        return root_collection_id
+
+    targets = sorted(collection_ids)
+    chains = await asyncio.gather(
+        *(
+            build_parent_chain(
+                app,
+                coll,
+                stop_at=root_collection_id,
+                stop_at_name=app.config["TARGET_COLLECTION_NAME"],
+                client=client,
+                cache=cache,
+            )
+            for coll in targets
+        )
+    )
+    reachable = reachable_chains(app, targets, chains, root_collection_id)
+    if not reachable or not all(
+        chain[0] == root_collection_id for chain, _ in reachable
+    ):
+        return root_collection_id
+
+    # The walk root is an ancestor of the targets but never the root itself: drop both
+    # ends. A target that is a direct child of the root has no ancestor to walk from,
+    # so it becomes the walk root, which indexes exactly the same subtree.
+    branches = [chain[1:] for chain, _ in reachable]
+    candidates = [branch[:-1] or branch for branch in branches]
+
+    prefix = candidates[0]
+    for branch in candidates[1:]:
+        common = []
+        for a, b in zip(prefix, branch):
+            if a != b:
+                break
+            common.append(a)
+        prefix = common
+
+    return prefix[-1] if prefix else root_collection_id
 
 
 async def resource_worker(
