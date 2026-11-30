@@ -371,7 +371,10 @@ def report_dts_sanitization(app, collection_id: str, anomalies: list[dict]):
 
 def load_excluded_collections_from_settings(settings_path: str) -> set:
     """
-    Parcourt les *.conf.json d'un dossier et extrait excludeCollectionIds
+    Parcourt les *.conf.json d'un dossier et extrait excludeCollectionIds.
+
+    Retourne les ids tels que fournis dans les fichiers, sans normalisation:
+    ThunderDots compare exactement, un id majuscule ne doit pas être abaissé.
     """
     excluded = set()
 
@@ -390,7 +393,7 @@ def load_excluded_collections_from_settings(settings_path: str) -> set:
 
             for coll_id in data.get("excludeCollectionIds", []):
                 if coll_id:
-                    excluded.add(coll_id.lower())
+                    excluded.add(coll_id)
 
         except Exception as e:
             print(f"⚠️ Impossible de lire {filepath}: {e}")
@@ -2728,9 +2731,20 @@ async def dotsplorer(app, collections):
         manual_excluded = app.config.get("ADDITIONAL_EXCLUDED_COLLECTIONS")
         print("You have manually also excluded the following collections ids:", manual_excluded)
 
-        excluded_collections = settings_excluded | manual_excluded
+        # ThunderDots compares exclusions exactly (ids as provided), while the crawl
+        # checks lower-cased ids, so keep both forms.
+        raw_excluded = settings_excluded | set(manual_excluded or [])
 
-        app.excluded_collections = excluded_collections
+        app.excluded_collections = {c.lower() for c in raw_excluded}
+
+        # split et suppression des espaces autour
+        target_collections = (
+            {c.strip() for c in collections.split(",") if c.strip()}
+            if collections
+            else None  # tout indexer
+        )
+        if target_collections:
+            print(f"Collections ciblées pour l'indexation: {target_collections}")
 
         # statistiques partagées du run d'indexation
         app.index_stats = {
@@ -2765,10 +2779,28 @@ async def dotsplorer(app, collections):
         from thunderdots import ThunderDots
         print("Building Thunderdots global graph...")
 
+        # A targeted indexing only walks the branch leading to its targets: walking
+        # the whole corpus from the root wastes the fetch and returns collections
+        # the crawl will ignore anyway.
+        async with httpx.AsyncClient(timeout=30.0) as walk_client:
+            walk_root = await fetch_walk_root(
+                app,
+                list(target_collections or []),
+                root_collection_id,
+                client=walk_client,
+                cache={},
+            )
+        if walk_root != root_collection_id:
+            print(
+                f"ThunderDots walk limited to {walk_root} "
+                f"(target collection {root_collection_id})"
+            )
+
         td = ThunderDots(
             endpoint_dts=app.config['DTS_URL'],
             collection_params={
-                "collection_id": app.config['TARGET_COLLECTION'],
+                "collection_id": walk_root,
+                "excluded_ids": raw_excluded,
                 "metadata_dublincore": None,
                 "metadata_extensions": None,
             },
@@ -2788,6 +2820,20 @@ async def dotsplorer(app, collections):
             include_fragments=False
         )
 
+        # A walk started below the root never emits the ancestors of the walk root;
+        # their context is injected at crawl time, so the root itself is only needed
+        # by a full walk starting at the root.
+        collection_results = td_results.setdefault("collection_results", [])
+        root_present = any(
+            (c.get("@id") or c.get("id")) == root_collection_id
+            for c in collection_results
+        )
+        if walk_root == root_collection_id and not root_present:
+            root_node = await fetch_collection(app, root_collection_id)
+            if root_node:
+                collection_results.append(root_node)
+                print(f"Root collection {root_collection_id} injected in ThunderDots results")
+
         # on le garde globalement accessible pour les facettes / autocomplete
         app.thunderdots_results = td_results
 
@@ -2797,14 +2843,6 @@ async def dotsplorer(app, collections):
         }
 
         print("Thunderdots graph built")
-
-        # --- traitement des collections ciblées ---
-        if collections:
-            # split et suppression des espaces autour
-            target_collections = {c.strip() for c in collections.split(",") if c.strip()}
-            print(f"Collections ciblées pour l'indexation: {target_collections}")
-        else:
-            target_collections = None  # tout indexer
 
         await crawl_collection(
             app=app,
