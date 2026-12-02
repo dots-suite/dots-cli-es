@@ -2085,26 +2085,25 @@ def reachable_chains(app, targets, chains, root_collection_id):
     return reachable
 
 
-async def fetch_walk_root(
+async def fetch_walk_contexts(
     app,
     collection_ids: list[str],
     root_collection_id: str,
     *,
     client: httpx.AsyncClient,
     cache: dict,
-) -> str:
+) -> dict[str, dict]:
     """
-    Return the highest ancestor shared by the targeted collections, strictly below
-    `root_collection_id`, so that a targeted indexing walks only the relevant subtree.
+    Crawl context of each targeted collection, keyed by its id: the walk starts there.
 
-    Targets unknown to the DTS are reported and skipped. Falls back to
-    `root_collection_id` when no target is left or when the shared ancestor cannot be
-    determined, which keeps the full walk correct.
+    A target unknown to the DTS, excluded (itself or an ancestor) or whose position
+    is unknown is reported and skipped. A target nested in another one is dropped,
+    being walked with it.
     """
-    if not collection_ids:
-        return root_collection_id
-
     targets = sorted(collection_ids)
+    if root_collection_id in targets:
+        return {root_collection_id: root_walk_context(root_collection_id)}
+
     chains = await asyncio.gather(
         *(
             build_parent_chain(
@@ -2118,28 +2117,45 @@ async def fetch_walk_root(
             for coll in targets
         )
     )
-    reachable = reachable_chains(app, targets, chains, root_collection_id)
-    if not reachable or not all(
-        chain[0] == root_collection_id for chain, _ in reachable
-    ):
-        return root_collection_id
 
-    # The walk root is an ancestor of the targets but never the root itself: drop both
-    # ends. A target that is a direct child of the root has no ancestor to walk from,
-    # so it becomes the walk root, which indexes exactly the same subtree.
-    branches = [chain[1:] for chain, _ in reachable]
-    candidates = [branch[:-1] or branch for branch in branches]
+    contexts = {}
+    ancestors = {}
 
-    prefix = candidates[0]
-    for branch in candidates[1:]:
-        common = []
-        for a, b in zip(prefix, branch):
-            if a != b:
-                break
-            common.append(a)
-        prefix = common
+    for chain, chain_label in reachable_chains(app, targets, chains, root_collection_id):
+        target = chain[-1]
 
-    return prefix[-1] if prefix else root_collection_id
+        excluded = next((cid for cid in chain[1:] if cid.lower() in app.excluded_collections), None)
+        if excluded:
+            print(f"⚠️ Collection {target} ignorée : {excluded} est exclue")
+            report_collection_exception(app, target, LookupError(f"{excluded} is excluded"), context="target_collection_excluded")
+            continue
+
+        positions = await fetch_ancestor_positions(app, chain, client=client, cache=cache)
+        missing = next((cid for cid in chain[1:] if cid not in positions), None)
+        if missing:
+            print(f"⚠️ Collection {target} ignorée : position de {missing} introuvable dans son parent")
+            report_collection_exception(app, target, LookupError(f"position of {missing} not found"), context="target_position_not_found")
+            continue
+
+        contexts[target] = walk_root_context(chain, chain_label, positions)
+        ancestors[target] = chain[:-1]
+
+    return {
+        target: context
+        for target, context in contexts.items()
+        if not any(ancestor in contexts for ancestor in ancestors[target])
+    }
+
+
+def root_walk_context(root_collection_id: str) -> dict:
+    """Context of a crawl that starts at the root collection."""
+    return {
+        "parent_id": root_collection_id,
+        "parent_path": None,
+        "parent_path_ids": None,
+        "parent_corpus_order": None,
+        "position": 1,
+    }
 
 
 def walk_root_context(chain: list[str], chain_label: list[str], positions: dict[str, int]) -> dict:
@@ -2604,10 +2620,10 @@ async def crawl_branch(app, chain: list[str], chain_label: list[str], target_col
                             )
 
 
-async def crawl_collection(app, collection_id: str, target_collections: set | None = None, parent_id=None, parent_path=None, parent_path_ids=None, parent_corpus_order=None, position=1):
+async def crawl_collection(app, walk_contexts: dict[str, dict], target_collections: set | None = None):
     """
     Entry point to crawl collections.
-    Handles full tree or only branches leading to target_collections.
+    Crawls each collection of walk_contexts, with the context it would have in a full crawl.
     """
     semaphore = asyncio.Semaphore(app.config.get("MAX_CONCURRENT_REQUESTS", 5))
     visited = set()
@@ -2643,52 +2659,17 @@ async def crawl_collection(app, collection_id: str, target_collections: set | No
         for _ in range(RESOURCE_WORKERS)
     ]
 
-    root_collection_id = app.config['TARGET_COLLECTION']
-    root_collection_name = app.config['TARGET_COLLECTION_NAME']
-
-    if target_collections:
-        tasks = []
-        cache = {}
-        targets = sorted(target_collections)
-        chains = await asyncio.gather(*(
-            build_parent_chain(app, coll, stop_at=root_collection_id, stop_at_name=root_collection_name, client=client, cache=cache)
-            for coll in targets
-        ))
-        # The walk started below the root, so the crawl starts at the walk root:
-        # drop the ancestors listed by parent_path_ids, whose context is passed down.
-        offset = len(parent_path_ids or [])
-        for chain, chain_label in reachable_chains(app, targets, chains, root_collection_id):
-            tasks.append(
-                crawl_branch(
-                    app=app,
-                    chain=chain[offset:],
-                    chain_label=chain_label[offset:],
-                    target_collections=target_collections,
-                    visited=visited,
-                    semaphore=semaphore,
-                    resource_queue=resource_queue,
-                    parent_id=parent_id,
-                    parent_path=parent_path,
-                    parent_path_ids=parent_path_ids,
-                    parent_corpus_order=parent_corpus_order,
-                    position=position,
-                )
-            )
-        await asyncio.gather(*tasks)
-
-    else:
-        # Full tree crawl
+    # One after the other: a blocked crawl holds semaphore slots the others would wait for
+    for collection_id, context in walk_contexts.items():
         await crawl_branch(
             app=app,
-            chain=[root_collection_id],
+            chain=[collection_id],
             chain_label=[],
-            target_collections=None,
+            target_collections=target_collections,
             visited=visited,
             semaphore=semaphore,
             resource_queue=resource_queue,
-            parent_id=root_collection_id,
-            parent_path=None,
-            parent_path_ids=None
+            **context,
         )
 
     await resource_queue.join()
@@ -2731,6 +2712,8 @@ async def dotsplorer(app, collections):
         - Écriture des fichiers JSONL
         - Indexation Elasticsearch via index_jsonl()
         - Optionally, limit indexing to specific collections with --collections.
+
+        Returns the ids of the collections crawled.
     """
     # Purge previous DTS fetch result (/out folder)
     out_dir = os.path.join(os.getcwd(), "out")
@@ -2820,124 +2803,76 @@ async def dotsplorer(app, collections):
         from thunderdots import ThunderDots
         print("Building Thunderdots global graph...")
 
-        # A targeted indexing only walks the branch leading to its targets: walking
-        # the whole corpus from the root wastes the fetch and returns collections
-        # the crawl will ignore anyway.
-        # Context the crawl starts from: the target collection itself, see walk_root_context
-        walk_context = {
-            "parent_id": None,
-            "parent_path": None,
-            "parent_path_ids": None,
-            "parent_corpus_order": None,
-            "position": 1,
-        }
-        async with httpx.AsyncClient(timeout=30.0) as walk_client:
-            walk_root = await fetch_walk_root(
-                app,
-                list(target_collections or []),
-                root_collection_id,
-                client=walk_client,
-                cache={},
-            )
-
-            # A walk started below the root never crawls the ancestors of the walk
-            # root: the crawl receives them as its starting context, as if it had
-            # descended from the root, so paths and corpus order stay identical.
-            if walk_root.lower() != root_collection_id.lower():
-                chain, chain_label = await build_parent_chain(
+        # A targeted run only walks its targets, a full run the root
+        if target_collections:
+            async with httpx.AsyncClient(timeout=30.0) as walk_client:
+                walk_contexts = await fetch_walk_contexts(
                     app,
-                    walk_root,
-                    stop_at=root_collection_id,
-                    stop_at_name=app.config["TARGET_COLLECTION_NAME"],
+                    list(target_collections),
+                    root_collection_id,
                     client=walk_client,
                     cache={},
                 )
-                if len(chain) < 2 or chain[0] != root_collection_id:
-                    print(f"⚠️ Parent chain of {walk_root} does not reach {root_collection_id}")
-                    report_collection_exception(
-                        app,
-                        walk_root,
-                        LookupError(f"parent chain does not reach {root_collection_id}"),
-                        context="walk_root_parent_chain_not_found",
-                    )
-                    walk_root = root_collection_id
-                else:
-                    positions = await fetch_ancestor_positions(
-                        app, chain, client=walk_client, cache={}
-                    )
-                    first_missing = next(
-                        (cid for cid in chain[1:] if cid not in positions), None
-                    )
-                    if first_missing:
-                        print(f"⚠️ Position of {first_missing} in its parent is unknown")
-                        report_collection_exception(
-                            app,
-                            first_missing,
-                            LookupError("ancestor position not found"),
-                            context="walk_root_position_not_found",
-                        )
-                        walk_root = root_collection_id
-                    else:
-                        walk_context = walk_root_context(chain, chain_label, positions)
-        if walk_root != root_collection_id:
-            print(
-                f"ThunderDots walk limited to {walk_root} "
-                f"(target collection {root_collection_id})"
+        else:
+            walk_contexts = {root_collection_id: root_walk_context(root_collection_id)}
+
+        collections_by_id = {}
+        resources_by_id = {}
+        app.thunderdots_temporal = {}
+
+        for walk_root in walk_contexts:
+            print(f"ThunderDots walk of {walk_root}")
+            td = ThunderDots(
+                endpoint_dts=app.config['DTS_URL'],
+                collection_params={
+                    "collection_id": walk_root,
+                    "excluded_ids": raw_excluded,
+                    "metadata_dublincore": None,
+                    "metadata_extensions": None,
+                },
+                resource_params={
+                    "fragment_mode": "navigation",
+                    "metadata_dublincore": None,
+                    "metadata_extensions": None,
+                    "add_head_to_content": False,
+                },
+                fragment_params=build_fragment_params(app),
             )
 
-        td = ThunderDots(
-            endpoint_dts=app.config['DTS_URL'],
-            collection_params={
-                "collection_id": walk_root,
-                "excluded_ids": raw_excluded,
-                "metadata_dublincore": None,
-                "metadata_extensions": None,
-            },
-            resource_params={
-                "fragment_mode": "navigation",
-                "metadata_dublincore": None,
-                "metadata_extensions": None,
-                "add_head_to_content": False,
-            },
-            fragment_params=build_fragment_params(app),
-        )
+            td.fetch()
+            td_results = td.results()
 
-        td.fetch()
-        td_results = td.results()
+            for node in td_results.get("collection_results", []):
+                collections_by_id.setdefault(node.get("@id") or node.get("id"), node)
+            for node in td_results.get("resource_results", []):
+                resources_by_id.setdefault(node.get("@id") or node.get("id"), node)
+            for doc in td.to_elastic_documents(include_fragments=False):
+                app.thunderdots_temporal.setdefault(doc["id"], doc.get("temporal", {}))
 
-        elastic_docs = td.to_elastic_documents(
-            include_fragments=False
-        )
-
-        # A walk started below the root never emits the ancestors of the walk root;
-        # their context is injected at crawl time, so the root itself is only needed
-        # by a full walk starting at the root.
-        collection_results = td_results.setdefault("collection_results", [])
-        root_present = any(
-            (c.get("@id") or c.get("id")) == root_collection_id
-            for c in collection_results
-        )
-        if walk_root == root_collection_id and not root_present:
+        if root_collection_id in walk_contexts and root_collection_id not in collections_by_id:
             root_node = await fetch_collection(app, root_collection_id)
             if root_node:
-                collection_results.append(root_node)
+                collections_by_id[root_collection_id] = root_node
                 print(f"Root collection {root_collection_id} injected in ThunderDots results")
 
-        # on le garde globalement accessible pour les facettes / autocomplete
-        app.thunderdots_results = td_results
+        # A target without a collection result (a resource, a failed fetch) is neither crawled nor purged
+        for walk_root in [cid for cid in walk_contexts if cid not in collections_by_id]:
+            del walk_contexts[walk_root]
+            print(f"⚠️ Collection {walk_root} ignorée : absente des collections de ThunderDots")
+            report_collection_exception(app, walk_root, LookupError(f"{walk_root} is not a walked collection"), context="target_collection_not_walked")
 
-        app.thunderdots_temporal = {
-            doc["id"]: doc.get("temporal", {})
-            for doc in elastic_docs
+        # on le garde globalement accessible pour les facettes / autocomplete
+        app.thunderdots_results = {
+            "collection_results": list(collections_by_id.values()),
+            "resource_results": list(resources_by_id.values()),
         }
 
         print("Thunderdots graph built")
 
         await crawl_collection(
             app=app,
-            collection_id=root_collection_id,
+            walk_contexts=walk_contexts,
             target_collections=target_collections,
-            **walk_context
         )
         # ─────────────────────────────
         # Résumé de fin d’indexation
@@ -2977,6 +2912,8 @@ async def dotsplorer(app, collections):
         print(f"⏱️  Durée totale du crawler          : {duration}")
         print("=" * 60 + "\n")
         #print("DTS collections and documents indexed successfully.")
+
+        return list(walk_contexts)
 
     except Exception as e:
         print('Indexation error (collections): ', str(e))
@@ -3077,8 +3014,9 @@ def make_cli():
         print('index _index_name:', app.config['FRAGMENT_INDEX'])
         print('index _index_name:', app.config['RESOURCE_INDEX'])
         crawl_failed = False
+        crawled_collections = []
         try:
-            asyncio.run(dotsplorer(
+            crawled_collections = asyncio.run(dotsplorer(
                 app=app,
                 collections=collections
             ))
@@ -3120,7 +3058,7 @@ def make_cli():
             if crawl_failed:
                 print("⚠️ Crawl interrompu : pas de purge, les documents déjà indexés sont conservés.")
             else:
-                purge_collections(app, es, collection_ids)
+                purge_collections(app, es, crawled_collections)
 
         # Union the collections of every resource before indexing: otherwise
         # the last branch written overwrites the branches seen before it.
@@ -3280,7 +3218,7 @@ def make_cli():
                 "total": timer_total_indexation,
             },
             reports=[csv_paths["passage_exceptions"], csv_paths["document_exceptions"]],
-            purged_collections=collection_ids if not crawl_failed else [],
+            purged_collections=crawled_collections if collection_ids and not crawl_failed else [],
         ))
 
         # A failed run must fail for the shell and the scripts that chain it

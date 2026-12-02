@@ -1,8 +1,5 @@
 import asyncio
 
-import pytest
-import thunderdots
-
 from dots_es import cli
 
 ROOT = "elec"
@@ -54,183 +51,27 @@ def make_app():
     return app
 
 
-# ── crawl_collection forwards the walk root context to crawl_branch ──────────
+# ── crawl_collection gives each walk its context ─────────────────────────────
 
 
-@pytest.fixture
-def branch_calls(monkeypatch):
+def test_crawl_collection_forwards_each_context_to_crawl_branch(monkeypatch):
     calls = []
 
-    async def fake_crawl_branch(*args, **kwargs):
+    async def fake_crawl_branch(**kwargs):
         calls.append(kwargs)
 
-    async def fake_build_parent_chain(app, collection_id, **kwargs):
-        return [[ROOT, "cid", "cid1983"], [ROOT_NAME, "CID", "CID 1983"]]
-
     monkeypatch.setattr(cli, "crawl_branch", fake_crawl_branch)
-    monkeypatch.setattr(cli, "build_parent_chain", fake_build_parent_chain)
-    return calls
-
-
-def test_crawl_collection_forwards_the_walk_context_to_crawl_branch(branch_calls):
-    asyncio.run(
-        cli.crawl_collection(
-            make_app(),
-            ROOT,
-            target_collections={"cid1983"},
-            parent_id=ROOT,
-            parent_path=ROOT_NAME,
-            parent_path_ids=[ROOT],
-            position=2,
-        )
-    )
-
-    assert len(branch_calls) == 1
-    # ancestors above the walk root are dropped: the crawl starts at cid
-    assert branch_calls[0]["chain"] == ["cid", "cid1983"]
-    assert branch_calls[0]["parent_id"] == ROOT
-    assert branch_calls[0]["parent_path"] == ROOT_NAME
-    assert branch_calls[0]["parent_path_ids"] == [ROOT]
-    assert branch_calls[0]["parent_corpus_order"] is None
-    assert branch_calls[0]["position"] == 2
-
-
-def test_crawl_collection_defaults_keep_the_current_behavior(branch_calls):
-    asyncio.run(cli.crawl_collection(make_app(), ROOT, target_collections={"cid1983"}))
-
-    assert branch_calls[0]["chain"] == [ROOT, "cid", "cid1983"]
-    assert branch_calls[0]["parent_id"] is None
-    assert branch_calls[0]["parent_path"] is None
-    assert branch_calls[0]["parent_path_ids"] is None
-    assert branch_calls[0]["parent_corpus_order"] is None
-    assert branch_calls[0]["position"] == 1
-
-
-# ── dotsplorer computes the context of the walk root ─────────────────────────
-
-
-def run_dotsplorer(monkeypatch, tmp_path, collections, walk_root, tree, positions=None):
-    """Run dotsplorer with every DTS / ThunderDots call faked; capture the context."""
-    collected = {"crawl_args": None, "exceptions": []}
-
-    async def fake_fetch_collection(app, collection_id, nav=None):
-        return {"@id": collection_id, "title": collection_id}
-
-    async def fake_fetch_walk_root(app, collection_ids, root_id, *, client, cache):
-        return walk_root
-
-    async def fake_build_parent_chain(app, collection_id, **kwargs):
-        return tree[collection_id]
-
-    async def fake_fetch_ancestor_positions(app, chain, *, client, cache):
-        return positions or {}
-
-    async def fake_crawl_collection(
-        app, collection_id, target_collections=None, **context
-    ):
-        collected["crawl_args"] = (collection_id, target_collections, context)
-
-    monkeypatch.setattr(cli, "fetch_collection", fake_fetch_collection)
-    monkeypatch.setattr(cli, "fetch_walk_root", fake_fetch_walk_root)
-    monkeypatch.setattr(cli, "build_parent_chain", fake_build_parent_chain)
-    monkeypatch.setattr(cli, "fetch_ancestor_positions", fake_fetch_ancestor_positions)
-    monkeypatch.setattr(cli, "crawl_collection", fake_crawl_collection)
-    monkeypatch.setattr(
-        cli,
-        "report_collection_exception",
-        lambda app, collection_id, error, context: collected["exceptions"].append(
-            (collection_id, context)
-        ),
-    )
-
-    class FakeThunderDots:
-        def __init__(self, **kwargs):
-            pass
-
-        def fetch(self):
-            pass
-
-        def results(self):
-            return {"collection_results": [], "resource_results": []}
-
-        def to_elastic_documents(self, include_fragments=False):
-            return []
-
-    monkeypatch.setattr(thunderdots, "ThunderDots", FakeThunderDots)
-
-    app = make_app()
-    app.config.update(
-        {
-            "DTS_URL": "http://dts",
-            "FRAGMENT_INDEX": "fragments",
-            "CUSTOM_SETTINGS_PATH": None,
-            "ADDITIONAL_EXCLUDED_COLLECTIONS": set(),
-        }
-    )
-    monkeypatch.chdir(tmp_path)
-    asyncio.run(cli.dotsplorer(app, collections))
-    return collected
-
-
-def test_dotsplorer_passes_the_walk_root_context(monkeypatch, tmp_path):
-    # walk root cid, direct child of elec: the crawl keeps elec as its parent context.
-    tree = {"cid": [[ROOT, "cid"], [ROOT_NAME, "CID"]]}
-    collected = run_dotsplorer(
-        monkeypatch, tmp_path, "cid1983", "cid", tree, positions={"cid": 2}
-    )
-
-    assert collected["crawl_args"] == (
-        ROOT,
-        {"cid1983"},
-        {
-            "parent_id": ROOT,
-            "parent_path": ROOT_NAME,
-            "parent_path_ids": [ROOT],
-            "parent_corpus_order": "000001",
-            "position": 2,  # real rank of cid in elec's member list
-        },
-    ), collected["exceptions"]
-
-
-def test_dotsplorer_two_level_walk_root_gets_its_parent_corpus_order(
-    monkeypatch, tmp_path
-):
-    tree = {"cid1983": [[ROOT, "cid", "cid1983"], [ROOT_NAME, "CID", "CID 1983"]]}
-    collected = run_dotsplorer(
-        monkeypatch,
-        tmp_path,
-        "deep",
-        "cid1983",
-        tree,
-        positions={"cid": 2, "cid1983": 1},
-    )
-
-    assert collected["crawl_args"][2] == {
-        "parent_id": "cid",
-        "parent_path": f"{ROOT_NAME} > CID",
-        "parent_path_ids": [ROOT, "cid"],
-        # corpus order of cid as a full walk builds it: root at 1, cid at its rank 2
-        "parent_corpus_order": "000001/000002",
-        "position": 1,
+    contexts = {
+        "cid": cli.walk_root_context([ROOT, "cid"], [ROOT_NAME, "CID"], {"cid": 2}),
+        "other": cli.walk_root_context([ROOT, "other"], [ROOT_NAME, "Autre"], {"other": 1}),
     }
 
+    asyncio.run(cli.crawl_collection(make_app(), contexts, {"cid", "other"}))
 
-def test_dotsplorer_without_collections_keeps_the_default_context(
-    monkeypatch, tmp_path
-):
-    collected = run_dotsplorer(monkeypatch, tmp_path, None, ROOT, {})
-
-    assert collected["crawl_args"] == (
-        ROOT,
-        None,
-        {
-            "parent_id": None,
-            "parent_path": None,
-            "parent_path_ids": None,
-            "parent_corpus_order": None,
-            "position": 1,
-        },
-    )
+    assert [call["chain"] for call in calls] == [["cid"], ["other"]]
+    for call, context in zip(calls, contexts.values()):
+        assert {key: call[key] for key in context} == context
+        assert call["target_collections"] == {"cid", "other"}
 
 
 # ── a targeted crawl indexes the same metadata as a full crawl ───────────────
