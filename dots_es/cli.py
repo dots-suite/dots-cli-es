@@ -3,6 +3,7 @@ import pprint
 import re
 import os
 import csv
+import itertools
 from datetime import datetime, timezone
 import time
 from functools import lru_cache
@@ -370,7 +371,10 @@ def report_dts_sanitization(app, collection_id: str, anomalies: list[dict]):
 
 def load_excluded_collections_from_settings(settings_path: str) -> set:
     """
-    Parcourt les *.conf.json d'un dossier et extrait excludeCollectionIds
+    Parcourt les *.conf.json d'un dossier et extrait excludeCollectionIds.
+
+    Retourne les ids tels que fournis dans les fichiers, sans normalisation:
+    ThunderDots compare exactement, un id majuscule ne doit pas être abaissé.
     """
     excluded = set()
 
@@ -389,7 +393,7 @@ def load_excluded_collections_from_settings(settings_path: str) -> set:
 
             for coll_id in data.get("excludeCollectionIds", []):
                 if coll_id:
-                    excluded.add(coll_id.lower())
+                    excluded.add(coll_id)
 
         except Exception as e:
             print(f"⚠️ Impossible de lire {filepath}: {e}")
@@ -2006,6 +2010,59 @@ async def build_parent_chain(
     return [chain, chain_label]
 
 
+# Prefix that keeps this cache apart from get_parent_collection's per-id entries
+ANCESTOR_MEMBERS_CACHE_PREFIX = "members:"
+
+
+async def get_collection_members(app, collection_id, client=None, cache=None) -> list[dict] | None:
+    """
+    Fetch the `member` list of a collection from the DTS API.
+
+    Memoizes in `cache` under a prefixed key, because get_parent_collection
+    stores a breadcrumb under the bare collection id. Returns None on error
+    (also cached, so a failing ancestor is requested once).
+    """
+    dts_url = app.config["DTS_URL"]
+    client = client or httpx.AsyncClient(timeout=30.0)
+    key = ANCESTOR_MEMBERS_CACHE_PREFIX + collection_id
+    if cache is not None and key in cache:
+        return cache[key]
+
+    try:
+        response = await client.get(f"{dts_url}/collection", params={"id": collection_id})
+        response.raise_for_status()
+        members = response.json().get("member") or []
+    except Exception as e:
+        print(f"⚠️ Error fetching members of collection {collection_id}: {e}")
+        report_collection_exception(app, collection_id, e, context="ancestor_members_http_error")
+        members = None
+
+    if cache is not None:
+        cache[key] = members
+    return members
+
+
+async def fetch_ancestor_positions(app, chain: list[str], *, client, cache) -> dict[str, int]:
+    """
+    Position of each collection of `chain` (root -> target) among its parent's members.
+
+    Returns {child_id: position}, position being the 1-based index of child_id
+    in its parent's `member` list. A member absent from a parent, or a parent
+    whose members cannot be fetched, is left out rather than raising.
+    """
+    positions = {}
+
+    for parent_id, child_id in itertools.pairwise(chain):
+        members = await get_collection_members(app, parent_id, client=client, cache=cache)
+
+        for position, member in enumerate(members or [], start=1):
+            if isinstance(member, dict) and member.get("@id") == child_id:
+                positions[child_id] = position
+                break
+
+    return positions
+
+
 def reachable_chains(app, targets, chains, root_collection_id):
     """
     Keep the parent chains of the targeted collections that reach the root.
@@ -2026,6 +2083,87 @@ def reachable_chains(app, targets, chains, root_collection_id):
         reachable.append((chain, chain_label))
 
     return reachable
+
+
+async def fetch_walk_root(
+    app,
+    collection_ids: list[str],
+    root_collection_id: str,
+    *,
+    client: httpx.AsyncClient,
+    cache: dict,
+) -> str:
+    """
+    Return the highest ancestor shared by the targeted collections, strictly below
+    `root_collection_id`, so that a targeted indexing walks only the relevant subtree.
+
+    Targets unknown to the DTS are reported and skipped. Falls back to
+    `root_collection_id` when no target is left or when the shared ancestor cannot be
+    determined, which keeps the full walk correct.
+    """
+    if not collection_ids:
+        return root_collection_id
+
+    targets = sorted(collection_ids)
+    chains = await asyncio.gather(
+        *(
+            build_parent_chain(
+                app,
+                coll,
+                stop_at=root_collection_id,
+                stop_at_name=app.config["TARGET_COLLECTION_NAME"],
+                client=client,
+                cache=cache,
+            )
+            for coll in targets
+        )
+    )
+    reachable = reachable_chains(app, targets, chains, root_collection_id)
+    if not reachable or not all(
+        chain[0] == root_collection_id for chain, _ in reachable
+    ):
+        return root_collection_id
+
+    # The walk root is an ancestor of the targets but never the root itself: drop both
+    # ends. A target that is a direct child of the root has no ancestor to walk from,
+    # so it becomes the walk root, which indexes exactly the same subtree.
+    branches = [chain[1:] for chain, _ in reachable]
+    candidates = [branch[:-1] or branch for branch in branches]
+
+    prefix = candidates[0]
+    for branch in candidates[1:]:
+        common = []
+        for a, b in zip(prefix, branch):
+            if a != b:
+                break
+            common.append(a)
+        prefix = common
+
+    return prefix[-1] if prefix else root_collection_id
+
+
+def walk_root_context(chain: list[str], chain_label: list[str], positions: dict[str, int]) -> dict:
+    """
+    Context the crawl needs to start at `chain[-1]` as if it descended from `chain[0]`.
+
+    `chain_label` holds the titles root -> walk root; `positions` the rank of each
+    child among its parent members. The parent path/metadata is that of `chain[-2]`,
+    whose corpus order is built like extract_metadata builds it: the root crawled at
+    position 1, then each intermediate ancestor at its own rank.
+    """
+    parent_path = " > ".join(chain_label[:-1]) or None
+
+    return {
+        "parent_id": chain[-2],
+        "parent_path": parent_path,
+        "parent_path_ids": chain[:-1],
+        "parent_corpus_order": "/".join(
+            [corpus_order_segment(1)]
+            + [corpus_order_segment(positions[cid]) for cid in chain[1:-1]]
+        )
+        or None,
+        "position": positions[chain[-1]],
+    }
 
 
 async def resource_worker(
@@ -2466,7 +2604,7 @@ async def crawl_branch(app, chain: list[str], chain_label: list[str], target_col
                             )
 
 
-async def crawl_collection(app, collection_id: str, target_collections: set | None = None, parent_id=None, parent_path=None, parent_path_ids=None):
+async def crawl_collection(app, collection_id: str, target_collections: set | None = None, parent_id=None, parent_path=None, parent_path_ids=None, parent_corpus_order=None, position=1):
     """
     Entry point to crawl collections.
     Handles full tree or only branches leading to target_collections.
@@ -2516,9 +2654,26 @@ async def crawl_collection(app, collection_id: str, target_collections: set | No
             build_parent_chain(app, coll, stop_at=root_collection_id, stop_at_name=root_collection_name, client=client, cache=cache)
             for coll in targets
         ))
+        # The walk started below the root, so the crawl starts at the walk root:
+        # drop the ancestors listed by parent_path_ids, whose context is passed down.
+        offset = len(parent_path_ids or [])
         for chain, chain_label in reachable_chains(app, targets, chains, root_collection_id):
-            parent_id = chain[-2]
-            tasks.append(crawl_branch(app, chain, chain_label, target_collections, visited, semaphore, resource_queue, parent_id, parent_path, parent_path_ids))
+            tasks.append(
+                crawl_branch(
+                    app=app,
+                    chain=chain[offset:],
+                    chain_label=chain_label[offset:],
+                    target_collections=target_collections,
+                    visited=visited,
+                    semaphore=semaphore,
+                    resource_queue=resource_queue,
+                    parent_id=parent_id,
+                    parent_path=parent_path,
+                    parent_path_ids=parent_path_ids,
+                    parent_corpus_order=parent_corpus_order,
+                    position=position,
+                )
+            )
         await asyncio.gather(*tasks)
 
     else:
@@ -2617,9 +2772,20 @@ async def dotsplorer(app, collections):
         manual_excluded = app.config.get("ADDITIONAL_EXCLUDED_COLLECTIONS")
         print("You have manually also excluded the following collections ids:", manual_excluded)
 
-        excluded_collections = settings_excluded | manual_excluded
+        # ThunderDots compares exclusions exactly (ids as provided), while the crawl
+        # checks lower-cased ids, so keep both forms.
+        raw_excluded = settings_excluded | set(manual_excluded or [])
 
-        app.excluded_collections = excluded_collections
+        app.excluded_collections = {c.lower() for c in raw_excluded}
+
+        # split et suppression des espaces autour
+        target_collections = (
+            {c.strip() for c in collections.split(",") if c.strip()}
+            if collections
+            else None  # tout indexer
+        )
+        if target_collections:
+            print(f"Collections ciblées pour l'indexation: {target_collections}")
 
         # statistiques partagées du run d'indexation
         app.index_stats = {
@@ -2654,10 +2820,76 @@ async def dotsplorer(app, collections):
         from thunderdots import ThunderDots
         print("Building Thunderdots global graph...")
 
+        # A targeted indexing only walks the branch leading to its targets: walking
+        # the whole corpus from the root wastes the fetch and returns collections
+        # the crawl will ignore anyway.
+        # Context the crawl starts from: the target collection itself, see walk_root_context
+        walk_context = {
+            "parent_id": None,
+            "parent_path": None,
+            "parent_path_ids": None,
+            "parent_corpus_order": None,
+            "position": 1,
+        }
+        async with httpx.AsyncClient(timeout=30.0) as walk_client:
+            walk_root = await fetch_walk_root(
+                app,
+                list(target_collections or []),
+                root_collection_id,
+                client=walk_client,
+                cache={},
+            )
+
+            # A walk started below the root never crawls the ancestors of the walk
+            # root: the crawl receives them as its starting context, as if it had
+            # descended from the root, so paths and corpus order stay identical.
+            if walk_root.lower() != root_collection_id.lower():
+                chain, chain_label = await build_parent_chain(
+                    app,
+                    walk_root,
+                    stop_at=root_collection_id,
+                    stop_at_name=app.config["TARGET_COLLECTION_NAME"],
+                    client=walk_client,
+                    cache={},
+                )
+                if len(chain) < 2 or chain[0] != root_collection_id:
+                    print(f"⚠️ Parent chain of {walk_root} does not reach {root_collection_id}")
+                    report_collection_exception(
+                        app,
+                        walk_root,
+                        LookupError(f"parent chain does not reach {root_collection_id}"),
+                        context="walk_root_parent_chain_not_found",
+                    )
+                    walk_root = root_collection_id
+                else:
+                    positions = await fetch_ancestor_positions(
+                        app, chain, client=walk_client, cache={}
+                    )
+                    first_missing = next(
+                        (cid for cid in chain[1:] if cid not in positions), None
+                    )
+                    if first_missing:
+                        print(f"⚠️ Position of {first_missing} in its parent is unknown")
+                        report_collection_exception(
+                            app,
+                            first_missing,
+                            LookupError("ancestor position not found"),
+                            context="walk_root_position_not_found",
+                        )
+                        walk_root = root_collection_id
+                    else:
+                        walk_context = walk_root_context(chain, chain_label, positions)
+        if walk_root != root_collection_id:
+            print(
+                f"ThunderDots walk limited to {walk_root} "
+                f"(target collection {root_collection_id})"
+            )
+
         td = ThunderDots(
             endpoint_dts=app.config['DTS_URL'],
             collection_params={
-                "collection_id": app.config['TARGET_COLLECTION'],
+                "collection_id": walk_root,
+                "excluded_ids": raw_excluded,
                 "metadata_dublincore": None,
                 "metadata_extensions": None,
             },
@@ -2677,6 +2909,20 @@ async def dotsplorer(app, collections):
             include_fragments=False
         )
 
+        # A walk started below the root never emits the ancestors of the walk root;
+        # their context is injected at crawl time, so the root itself is only needed
+        # by a full walk starting at the root.
+        collection_results = td_results.setdefault("collection_results", [])
+        root_present = any(
+            (c.get("@id") or c.get("id")) == root_collection_id
+            for c in collection_results
+        )
+        if walk_root == root_collection_id and not root_present:
+            root_node = await fetch_collection(app, root_collection_id)
+            if root_node:
+                collection_results.append(root_node)
+                print(f"Root collection {root_collection_id} injected in ThunderDots results")
+
         # on le garde globalement accessible pour les facettes / autocomplete
         app.thunderdots_results = td_results
 
@@ -2687,18 +2933,11 @@ async def dotsplorer(app, collections):
 
         print("Thunderdots graph built")
 
-        # --- traitement des collections ciblées ---
-        if collections:
-            # split et suppression des espaces autour
-            target_collections = {c.strip() for c in collections.split(",") if c.strip()}
-            print(f"Collections ciblées pour l'indexation: {target_collections}")
-        else:
-            target_collections = None  # tout indexer
-
         await crawl_collection(
             app=app,
             collection_id=root_collection_id,
-            target_collections=target_collections
+            target_collections=target_collections,
+            **walk_context
         )
         # ─────────────────────────────
         # Résumé de fin d’indexation
