@@ -2980,6 +2980,8 @@ async def dotsplorer(app, collections):
 
     except Exception as e:
         print('Indexation error (collections): ', str(e))
+        # The caller must know: a failed crawl purges nothing
+        raise
 
 def make_cli():
     """ Creates a Command Line Interface for everydays tasks
