@@ -241,6 +241,15 @@ SEARCH_FIELDS = [
         SearchFieldType.TEXT,
     ),
 
+    # Other forms of the title (Ducange: the variant forms of an entry), searched as the title
+    SearchField(
+        "dct:alternative",
+        "dublincore.alternative",
+        SearchFieldFamily.DCT,
+        SearchFieldType.TEXT,
+        multiple=True,
+    ),
+
     SearchField(
         "dct:creator",
         "dublincore.creator",

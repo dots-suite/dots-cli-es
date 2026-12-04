@@ -98,7 +98,7 @@ At fragment scope:
   text query the order is strict; with one, a very relevant undated fragment can still rank above a
   weakly relevant dated one. An explicit `sort` replaces this order;
 - **notice mode** has no match in `content`: `highlight.content` holds its first 50 characters as a
-  preview (`no_match_size`).
+  preview (`no_match_size`), 300 with `prefix` (below) or without `query`.
 
 A `range[...]` on the dates of the other level (`fragment_temporal.*` at resource scope,
 `temporal.*` at fragment scope), a `sort` criterion that only exists for resources (`title`,
@@ -127,6 +127,44 @@ selection. A structure facet with a single value offers no choice and is not ret
 ]
 ```
 
+### Title prefix and grouping by edited passage
+
+At fragment scope, **`prefix`** (a flag, like `no-highlight`) reads `query` as the start of the
+fragments' title or of one of their other forms (`dublinCore.alternative` of the DTS navigation,
+indexed as `fragment_metadata.dublincore.alternative`: `forestu` finds the FORESTA sub-entry whose
+forms are Foreste and Forestus), taken literally: no operator, no wildcard (`feu*` finds nothing). Titles and query
+are compared once folded: lowercase, accents and ligatures folded (`Æ` as `ae`), the leading
+numbering left out (`1. FODRA Plumbi` starts with `fodra`). `u`/`v` and `i`/`j` are not equivalent.
+Elasticsearch gives the candidates, a title word starting with each query word, and the start of
+the whole title is checked by the API (`dots_es/api/title_prefix.py`): no index field is needed.
+The fragments are listed in corpus order, each with the first 300 characters of its content in
+`highlight.content` as a preview, and its `ancestors` (Ducange: the entry of a sub-entry).
+
+**`editByCiteType`** (comma-separated types, the reading setting of the same name)
+groups the fragments under the passage they are read in: the fragment itself when of one of these
+types, else its nearest such ancestor. The response then carries `buckets`, one per passage, in
+corpus order and paged by `page[...]`: the passage (`matched` tells if its own title matches; a
+passage found by its children only is described by their `ancestors`) and its matching children in
+`hits`. `bucket_count` counts the passages, `total_count` the matching fragments, `data` is empty.
+
+```
+?query=feu&scope=fragment&collectionId=ducange&citeType=entry,sous-vedette&no-highlight&prefix&editByCiteType=entry
+→ FELTRUM (matched: false, hits: Feutrum, Feutrum, Feutre), FEU (matched: true, hits: []), …
+```
+
+Without `query`, `editByCiteType` lists every passage of these types, paged by Elasticsearch, each
+with all its children in `hits` (Ducange: 90,388 entries, about 0.1 s a page); a facet, filter or
+date range then groups the fragments it keeps, as above.
+
+Grouped, the `resources` and `collections` facets count passages read rather than fragments
+(Ducange without query: 90,388 entries over the letters). The `citeType` and `level` facets are
+neither returned nor applied: the passages are listed whatever the types of their children. Other
+facets still count fragments.
+
+With a full-text `query`, `editByCiteType` groups its fragments the same way. `prefix` and
+`editByCiteType` are refused at resource scope (**HTTP 400**). Every matching fragment is read on each request: a one-letter query reads
+about 12,000 fragments of Ducange (about 1 s).
+
 ### Corpus order
 
 Resources and fragments carry `corpus_order`, the position of each collection in its parent, then of
@@ -136,6 +174,25 @@ corpus, as the tables of contents show it; it is also the last resort of every s
 
 The values of the `collections` and `resources` facets carry the smallest `corpus_order` of their
 documents, so that a client can list them in corpus order.
+
+## Highlight patterns
+
+`highlight_patterns` lists the terms the query searches in the text, for the client to mark the
+passage it opens (`dots_es/api/highlight_patterns.py`). They follow the `query_string` syntax:
+
+| Query | Pattern |
+|---|---|
+| `abbatia`, `+abbatia`, `content:abbatia` | `{"type": "word", "value": "abbatia"}` |
+| `"in feudum dare"` | `{"type": "phrase", ...}`; with a proximity (`"feudum dare"~3`), one `word` per word |
+| `feud*` | `{"type": "prefix", "value": "feud"}` |
+| `fe?d*m`, `*dum` | `{"type": "wildcard", "value": "fe?d*m"}` |
+| `feudum~`, `feudum~1` | `{"type": "fuzzy", "value": "feudum", "distance": 2}` (1) |
+| `/feud.m/` | `{"type": "regexp", "value": "feud.m"}`, matched against whole words |
+
+`AND`, `OR`, `&&`, `||`, groups and boosts (`^2`) give no pattern of their own. A negated clause
+(`NOT x`, `-x`, `!x`, `NOT (x OR y)`), a range and a field other than `content` and `title` give
+none. A title prefix search gives a single `prefix` pattern, the query as typed. The client compares
+folded forms, as the index: case, accents and ligatures do not count.
 
 ## Query parameters
 
@@ -151,6 +208,8 @@ documents, so that a client can list them in corpus order.
 | `facets` | none | JSON object `{canonical_key: [values]}` of selected facet values. `collections`, `resources`, `citeType` and `level` use OR logic; every other facet uses AND. |
 | `citeType` | none | Fragment types listed at fragment scope, see [Fragment types and levels](#fragment-types-and-levels). |
 | `level` | none | Fragment levels listed at fragment scope, same section. |
+| `prefix` | absent | At fragment scope, `query` is the start of the title, see [Title prefix](#title-prefix-and-grouping-by-edited-passage). |
+| `editByCiteType` | none | With `prefix` or without `query`, fragments grouped under the passage they are read in, same section. |
 | `excludeFacets` <sup>*</sup> | none | Comma-separated canonical keys not to compute or return. `collections`, `resources`, `citeType` and `level` are valid values. |
 | `excludeTemporalFacets` <sup>*</sup> | none | Same, for temporal range facets. |
 | `range[<field>]` | none | Repeated-key syntax, e.g. `range[temporal.temporal.dublincore.created_start]=gte:1200,lte:1300`. Operators: `gt`, `gte`, `lt`, `lte`. See [Date ranges](#date-ranges). |

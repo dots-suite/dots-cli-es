@@ -1,5 +1,6 @@
 import json
 import pprint
+import re
 import time
 from typing import Callable
 from flask import Response, request, current_app
@@ -16,6 +17,18 @@ from dots_es.api.temporal import (
     unflatten_dict
 )
 
+from dots_es.api.highlight_patterns import extract_highlight_patterns
+from dots_es.api.title_prefix import (
+    UNIT_FACET_KEYS,
+    browse_edit_units,
+    browse_facet_counts,
+    count_units_by_facet,
+    group_by_edit_unit,
+    is_selected,
+    scan,
+    selected_ids,
+    title_prefix_fragments,
+)
 from dots_es.api.search_fields import (
     FACET_SIZE,
     warn_truncated_facets,
@@ -73,6 +86,14 @@ HIGHLIGHT_CONFIG = {
     }
 }
 
+# Title prefix search or no query: nothing matches the content, whose start previews each fragment
+PREVIEW_SIZE = 300
+PREVIEW_HIGHLIGHT_CONFIG = {
+    **HIGHLIGHT_CONFIG,
+    "fields": {"content": {**HIGHLIGHT_CONFIG["fields"]["content"], "no_match_size": PREVIEW_SIZE}},
+}
+
+
 def parse_query_param(query_param: str, searchType: str = "notice"):
     """
     Parser ES :
@@ -119,6 +140,7 @@ def parse_query_param(query_param: str, searchType: str = "notice"):
         "fragment_notice": [
             "title",
             "fragment_metadata.dublincore.title",
+            "fragment_metadata.dublincore.alternative",
             "fragment_metadata.extensions.name"
         ]
     }
@@ -234,97 +256,6 @@ def parse_range_parameter():
                 _range[key][op] = value
             _parsed_ranges.append(_range)
     return _parsed_ranges
-
-
-import re
-
-def extract_highlight_patterns(query: str):
-    if not query:
-        return []
-
-    patterns = []
-
-    # 1. phrases exactes "..."
-    phrases = re.findall(r'"([^"]+)"', query)
-    for p in phrases:
-        patterns.append({
-            "type": "phrase",
-            "value": p
-        })
-
-    query_clean = re.sub(r'"([^"]+)"', '', query)
-
-    # 2. tokens
-    tokens = re.split(r'\s+', query_clean)
-
-    for token in tokens:
-        token = token.strip()
-        token = re.sub(r'^[()]+|[()]+$', '', token)
-        if not token:
-            continue
-
-        upper = token.upper()
-
-        # skip opérateurs
-        if upper in {
-            "AND", "OR", "NOT",
-            "TO"
-        }:
-            continue
-
-        if token in {"(", ")", "[", "]", "{", "}"}:
-            continue
-
-        # field queries
-        if ":" in token:
-            field, value = token.split(":", 1)
-            field = field.strip()
-            field = field.lstrip("+-")
-            value = value.strip()
-
-            if not value:
-                continue
-
-            # wildcard prefix/suffix
-            if "*" in value:
-                patterns.append({
-                    "type": "prefix",
-                    "value": value.replace("*", ""),
-                    "field": field
-                })
-            elif "?" in value:
-                patterns.append({
-                    "type": "wildcard",
-                    "value": value,
-                    "field": field
-                })
-            else:
-                patterns.append({
-                    "type": "word",
-                    "value": value,
-                    "field": field
-                })
-
-            continue
-
-        # wildcards globaux
-        if "*" in token:
-            patterns.append({
-                "type": "prefix",
-                "value": token.replace("*", "")
-            })
-        elif "?" in token:
-            patterns.append({
-                "type": "wildcard",
-                "value": token
-            })
-        else:
-            patterns.append({
-                "type": "word",
-                "value": token
-            })
-
-    return patterns
 
 
 def build_facet_clause(es_field: str, values: list, match_any: bool = False) -> dict:
@@ -597,6 +528,27 @@ def is_collection_indexed(index: str, collection_id: str) -> bool:
     return result["count"] > 0
 
 
+def fragment_hit(source: dict, resource_titles: dict) -> dict:
+    """A fragment as the fragment search returns it, without its highlight."""
+    return {
+        "resource_id": source.get("resource_id"),
+        "resource_title": resource_titles.get(source.get("resource_id")),
+        "corpus_order": source.get("corpus_order"),
+        "collection_facets": source.get("collection_facets", []),
+        "path_ids": source.get("path_ids", []),
+        "passage_id": source.get("passage_id"),
+        "title": source.get("title"),
+        "level": source.get("level", 1),
+        "citeType": source.get("citeType"),
+        "ancestors": source.get("ancestors", []),
+        "metadata": source.get("fragment_metadata", {}),
+        "temporal": unflatten_dict({
+            key.removeprefix("temporal."): value
+            for key, value in source.get("fragment_temporal", {}).items()
+        }),
+    }
+
+
 def register_search_endpoint(
     app,
     api_version="1.0",
@@ -700,8 +652,21 @@ def register_search_endpoint(
         if (cite_types or levels) and scope != "fragment":
             return Response("citeType and level require scope=fragment", status=400)
 
+        # The query is the start of the fragments' title, taken literally (title_prefix.py)
+        prefix = isinstance(request.args.get("prefix", False), str)
+
+        # Fragments grouped under the passage they are read in, of these types (reading settings)
+        edit_by_cite_type = [c.strip() for c in (request.args.get("editByCiteType") or "").split(",") if c.strip()]
+
+        if (prefix or edit_by_cite_type) and scope != "fragment":
+            return Response("prefix and editByCiteType require scope=fragment", status=400)
+
+
         query_param: str = request.args.get("query", None)
-        patterns = extract_highlight_patterns(query_param)
+        if prefix:
+            patterns = [{"type": "prefix", "value": query_param.strip()}] if (query_param or "").strip() else []
+        else:
+            patterns = extract_highlight_patterns(query_param)
 
         ranges: list[dict] = parse_range_parameter()
 
@@ -737,8 +702,9 @@ def register_search_endpoint(
             except json.JSONDecodeError:
                 selected_facets = {}
 
-        # Structure facets only exist at fragment scope
-        if scope != "fragment":
+        # Structure facets only exist at fragment scope, and not for passages read, which are listed
+        # whatever the types of their children
+        if scope != "fragment" or edit_by_cite_type:
             selected_facets = {k: v for k, v in selected_facets.items() if k not in STRUCTURE_FACETS}
 
 
@@ -835,7 +801,7 @@ def register_search_endpoint(
                         "fragment_temporal"
                     ],
                     # Notice mode: no match on content, no_match_size gives a preview
-                    "highlight": HIGHLIGHT_CONFIG,
+                    "highlight": PREVIEW_HIGHLIGHT_CONFIG if prefix or not query_param else HIGHLIGHT_CONFIG,
                     # Ties (no query, equal scores) keep the document order
                     "sort": (sort_criteriae or [{"_score": "desc"}]) + [
                         CORPUS_ORDER_SORT,
@@ -851,16 +817,31 @@ def register_search_endpoint(
 
                 query_type = "fragment_notice" if no_highlight else "fulltext"
 
-                if query_param:
-                    body_query["query"]["bool"]["must"].extend(parse_query_param(query_param, query_type))
-                else:
-                    body_query["query"]["bool"]["must"].append({"match_all": {}})
-
                 level_filters = []
                 if cite_types:
                     level_filters.append({"terms": {"citeType": cite_types}})
                 if levels:
                     level_filters.append({"terms": {"level": levels}})
+
+                prefix_fragments = []
+
+                if prefix and query_param:
+                    prefix_fragments = title_prefix_fragments(
+                        current_app.elasticsearch,
+                        index,
+                        query_param,
+                        [{"term": {"type.keyword": "fragment"}}, scope_filter] + level_filters
+                    )
+                    body_query["query"]["bool"]["must"].append(
+                        {"ids": {"values": [f["_id"] for f in prefix_fragments]}}
+                        if prefix_fragments
+                        else {"match_none": {}}
+                    )
+                elif query_param:
+                    body_query["query"]["bool"]["must"].extend(parse_query_param(query_param, query_type))
+                else:
+                    body_query["query"]["bool"]["must"].append({"match_all": {}})
+
                 body_query["query"]["bool"]["filter"].extend(level_filters)
 
                 # Facets without any value on these fragments are not returned
@@ -916,7 +897,7 @@ def register_search_endpoint(
                 # citeType always, level when the search is restricted to some levels
                 structure_facets = [
                     key for key in STRUCTURE_FACETS
-                    if key not in excluded_facets and (key != "level" or levels)
+                    if key not in excluded_facets and (key != "level" or levels) and not edit_by_cite_type
                 ]
 
                 for key in structure_facets:
@@ -975,40 +956,112 @@ def register_search_endpoint(
                         [build_open_range(r) for r in ranges]
                     )
 
+                # Grouped: the groups are paged here, the search only gives the facets
+                if edit_by_cite_type:
+                    body_query["size"] = 0
+
                 search_result = current_app.elasticsearch.search(index=index, body=body_query)
 
                 warn_truncated_facets(search_result.get("aggregations"))
 
+                groups = []
+                page_groups = []
+                group_count = 0
+
+                # Grouped: the facets count passages read, {key: {id: count}}
+                unit_counts = {}
+                selections = selected_ids(selected_facets) if edit_by_cite_type else {}
+
+                if edit_by_cite_type:
+                    unit_clauses = resource_facet_filters + collection_filters
+                    # Narrowed by more than the facets counted here
+                    is_narrowed = bool(filters_param or ranges or any(
+                        values for key, values in selected_facets.items() if key not in UNIT_FACET_KEYS
+                    ))
+
+                    # A resource or collection holds its passages read with their children
+                    if not query_param and not is_narrowed:
+                        # Every passage read, paged by Elasticsearch, with all its children
+                        page_groups, group_count = browse_edit_units(
+                            current_app.elasticsearch, index, body_query["query"], edit_by_cite_type, num_page, page_size
+                        )
+                        unit_counts = browse_facet_counts(
+                            current_app.elasticsearch, index, body_query["query"], edit_by_cite_type
+                        )
+                        # A selected facet is counted without its own selection
+                        for key, own_clauses in ((RESOURCES_FACET, resource_facet_filters), ("collections", collection_filters)):
+                            if key in selections:
+                                unit_counts[key] = browse_facet_counts(
+                                    current_app.elasticsearch, index, {"bool": {
+                                        "must": body_query["query"]["bool"]["must"],
+                                        "filter": [
+                                            clause for clause in body_query["query"]["bool"]["filter"]
+                                            if not any(clause is own for own in own_clauses)
+                                        ]
+                                    }}, edit_by_cite_type, [key]
+                                )[key]
+                    else:
+                        # The fragments of the query but the selections of the facets counted here
+                        candidates = prefix_fragments if prefix and query_param and not is_narrowed else scan(
+                            current_app.elasticsearch, index, {"bool": {
+                                "must": body_query["query"]["bool"]["must"],
+                                "filter": [
+                                    clause for clause in body_query["query"]["bool"]["filter"]
+                                    if not any(clause is own for own in unit_clauses)
+                                ]
+                            }}
+                        )
+                        groups = group_by_edit_unit(
+                            [fragment for fragment in candidates if is_selected(fragment, selections)], edit_by_cite_type
+                        )
+                        page_groups = groups[(num_page - 1) * page_size: num_page * page_size]
+                        group_count = len(groups)
+                        unit_counts = count_units_by_facet(candidates, edit_by_cite_type, selections, UNIT_FACET_KEYS)
+
+                # Grouped full text: the passages of the page are asked again for their highlight
+                group_highlights = {}
+                if page_groups and not no_highlight:
+                    page_ids = [
+                        fragment["_id"]
+                        for group in page_groups
+                        for fragment in ([group["unit"]] if group["matched"] else []) + group["children"]
+                        if fragment.get("_id")
+                    ]
+                    highlighted = current_app.elasticsearch.search(index=index, body={
+                        "query": {"bool": {
+                            "must": body_query["query"]["bool"]["must"],
+                            "filter": [{"ids": {"values": page_ids}}]
+                        }},
+                        "_source": False,
+                        "size": len(page_ids),
+                        "highlight": body_query["highlight"],
+                    })
+                    group_highlights = {
+                        hit["_id"]: hit.get("highlight", {}).get("content") or []
+                        for hit in highlighted["hits"]["hits"]
+                    }
+
+                def group_hit(fragment):
+                    hit = fragment_hit(fragment, resource_titles)
+                    if group_highlights:
+                        hit["highlight"] = {"content": group_highlights.get(fragment.get("_id")) or []}
+                    return hit
+
                 resource_titles = get_resource_titles(
                     resource_index,
                     {hit["_source"].get("resource_id") for hit in search_result["hits"]["hits"]}
+                    | {group["unit"].get("resource_id") for group in page_groups}
                 )
 
-                results = []
-
-                for hit in search_result["hits"]["hits"]:
-                    source = hit["_source"]
-
-                    results.append({
-                        "resource_id": source.get("resource_id"),
-                        "resource_title": resource_titles.get(source.get("resource_id")),
-                        "corpus_order": source.get("corpus_order"),
-                        "collection_facets": source.get("collection_facets", []),
-                        "path_ids": source.get("path_ids", []),
-                        "passage_id": source.get("passage_id"),
-                        "title": source.get("title"),
-                        "level": source.get("level", 1),
-                        "citeType": source.get("citeType"),
-                        "ancestors": source.get("ancestors", []),
-                        "metadata": source.get("fragment_metadata", {}),
-                        "temporal": unflatten_dict({
-                            key.removeprefix("temporal."): value
-                            for key, value in source.get("fragment_temporal", {}).items()
-                        }),
+                results = [
+                    {
+                        **fragment_hit(hit["_source"], resource_titles),
                         "highlight": {
                             "content": hit.get("highlight", {}).get("content") or []
                         }
-                    })
+                    }
+                    for hit in search_result["hits"]["hits"]
+                ]
 
                 facets = extract_searchfield_facets(
                     search_result["aggregations"],
@@ -1041,6 +1094,15 @@ def register_search_endpoint(
                             "corpus_order": first_corpus_order(bucket)
                         })
 
+                # Grouped: passages read instead of fragments, a selected value kept at 0
+                for key, counts in unit_counts.items():
+                    if key in facets:
+                        facets[key] = [
+                            {**value, "count": counts.get(value["id"], 0)}
+                            for value in facets[key]
+                            if counts.get(value["id"]) or value["id"] in selections.get(key, set())
+                        ]
+
                 r = {
                     "data": results,
                     "total_count": search_result["hits"]["total"]["value"],
@@ -1054,6 +1116,18 @@ def register_search_endpoint(
                         iso_fields
                     )
                 }
+
+                if edit_by_cite_type:
+                    # A group: the passage read, and its matching children in "hits"
+                    r["buckets"] = [
+                        {
+                            **group_hit(group["unit"]),
+                            "matched": group["matched"],
+                            "hits": [group_hit(child) for child in group["children"]]
+                        }
+                        for group in page_groups
+                    ]
+                    r["bucket_count"] = group_count
 
             # === CAS 1 : Recherche simple sur ressources filtrée par collection ===
             elif no_highlight:
