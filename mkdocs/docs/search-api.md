@@ -69,9 +69,9 @@ Two parameters combine into four searches:
 | | `scope=resource` (default) | `scope=fragment` |
 |---|---|---|
 | **Notice** (`no-highlight`) | Resource records (above). | Fragments, queried on `title`, `fragment_metadata.dublincore.title`, `fragment_metadata.extensions.name`. |
-| **Full-text** | Fragments grouped by resource (above). | Fragments, queried on `content` and `title`, highlighted. |
+| **Full-text** | Fragments grouped by resource (above). | Fragments, queried on `content` and `title`, highlighted, grouped by resource. |
 | Metadata and dates | `resource_metadata`, `temporal` | `fragment_metadata`, `fragment_temporal` |
-| Results | `data` (notice) or `buckets` (full-text) | `data`: one item per fragment, never grouped |
+| Results | `data` (notice) or `buckets` (full-text) | `data` (notice), `buckets` (full-text with a query) |
 
 The two levels never mix. A resource search uses no fragment metadata or date, and a fragment search
 no resource metadata or date, whether for filtering, facets or sorting. The only resource data in a
@@ -80,7 +80,13 @@ title and collections returned for display.
 
 At fragment scope:
 
-- **results** are a flat list, so sorting and pagination apply to fragments: `sort=dublinCore.date`
+- **full-text results with a query** are grouped by resource: the fragments are collapsed by
+  `resource_id`, as at resource scope, but filtered by `citeType` and `level` and faceted on their
+  own metadata. `buckets` holds one item per resource of the page (`resource_id`, flattened
+  `resource_metadata`, `temporal`, `collection_ids`, `path_ids`) with its matching fragments in
+  `hits` (at most 100, with `highlight.content`); `bucket_count` counts the resources and
+  `total_count` the fragments. Not with `prefix` or `editByCiteType`, which have their own lists;
+- **other results** are a flat list, so sorting and pagination apply to fragments: `sort=dublinCore.date`
   lists the acts from the oldest to the most recent, and `total_count` counts fragments. Each item
   carries `passage_id`, `title`, `level`, `citeType`, `ancestors`, its `metadata`
   (`fragment_metadata`), its unflattened `temporal`, `highlight.content`, and, for display,

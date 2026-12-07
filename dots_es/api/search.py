@@ -1000,12 +1000,9 @@ def register_search_endpoint(
                 if edit_by_cite_type:
                     body_query["size"] = 0
 
-                # Full text grouped by resource (groupby[field]=resource_id): the page lists resources,
-                # each with its matching fragments of these types; the passages read keep their own grouping
-                group_by_resource = (
-                    request.args.get("groupby[field]") == "resource_id"
-                    and bool(query_param) and not no_highlight and not prefix and not edit_by_cite_type
-                )
+                # Full text with a term: the page lists resources, each with its matching fragments of
+                # these types; the passages read (editByCiteType) keep their own grouping
+                group_by_resource = bool(query_param) and not no_highlight and not prefix and not edit_by_cite_type
 
                 if group_by_resource:
                     del body_query["highlight"]
