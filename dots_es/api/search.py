@@ -549,6 +549,46 @@ def fragment_hit(source: dict, resource_titles: dict) -> dict:
     }
 
 
+# Matching fragments of a resource in a full-text search grouped by resource, as the resource search lists them
+RESOURCE_INNER_HITS = {
+    "name": "fragments",
+    "size": 100,
+    "sort": [{"_score": "desc"}],
+    "_source": ["passage_id", "title", "level", "ancestors", "citeType"],
+    "highlight": HIGHLIGHT_CONFIG
+}
+
+
+def resource_bucket(source: dict, inner_hits: list) -> dict:
+    """A resource of a full-text search grouped by resource, with its matching fragments in "hits"."""
+    return {
+        "resource_id": source.get("resource_id"),
+        **source.get("resource_metadata", {}),
+        "temporal": unflatten_dict({
+            key.removeprefix("temporal."): value
+            for key, value in source.get("temporal", {}).items()
+        }),
+        "collection_ids": list({
+            c.get("collection_id")
+            for c in source.get("collections", [])
+            if c.get("collection_id")
+        }),
+        "hits": [
+            {
+                "passage_id": h["_source"].get("passage_id"),
+                "title": h["_source"].get("title"),
+                "level": h["_source"].get("level", 1),
+                "ancestors": h["_source"].get("ancestors", []),
+                "citeType": h["_source"].get("citeType"),
+                "highlight": {
+                    "content": h.get("highlight", {}).get("content") or []
+                }
+            }
+            for h in inner_hits
+        ]
+    }
+
+
 def register_search_endpoint(
     app,
     api_version="1.0",
@@ -772,8 +812,8 @@ def register_search_endpoint(
 
         try:
 
-            # === CAS 3 : Fragment search, notice or full-text, one hit per fragment ===
-            # Only the fragment's own metadata and dates: no resource metadata or date
+            # === CAS 3 : Fragment search, notice or full-text, one hit per fragment, or per resource
+            # in full text grouped by resource. Facets on the fragment's own metadata and dates
             if scope == "fragment":
                 print('\nFRAGMENT SEARCH')
 
@@ -960,6 +1000,20 @@ def register_search_endpoint(
                 if edit_by_cite_type:
                     body_query["size"] = 0
 
+                # Full text grouped by resource (groupby[field]=resource_id): the page lists resources,
+                # each with its matching fragments of these types; the passages read keep their own grouping
+                group_by_resource = (
+                    request.args.get("groupby[field]") == "resource_id"
+                    and bool(query_param) and not no_highlight and not prefix and not edit_by_cite_type
+                )
+
+                if group_by_resource:
+                    del body_query["highlight"]
+                    body_query["collapse"] = {"field": "resource_id", "inner_hits": RESOURCE_INNER_HITS}
+                    body_query["aggregations"]["resource_count"] = {
+                        "cardinality": {"field": "resource_id", "precision_threshold": 40000}
+                    }
+
                 search_result = current_app.elasticsearch.search(index=index, body=body_query)
 
                 warn_truncated_facets(search_result.get("aggregations"))
@@ -1128,6 +1182,33 @@ def register_search_endpoint(
                         for group in page_groups
                     ]
                     r["bucket_count"] = group_count
+
+                if group_by_resource:
+                    page_hits = search_result["hits"]["hits"]
+                    resources = {}
+
+                    if page_hits:
+                        resource_result = current_app.elasticsearch.search(index=resource_index, body={
+                            "query": {"ids": {"values": [hit["_source"]["resource_id"] for hit in page_hits]}},
+                            "_source": ["resource_id", "resource_metadata", "temporal", "collections"],
+                            "size": len(page_hits)
+                        })
+                        resources = {
+                            hit["_source"]["resource_id"]: hit["_source"]
+                            for hit in resource_result["hits"]["hits"]
+                        }
+
+                    r["buckets"] = [
+                        {
+                            **resource_bucket(
+                                resources.get(hit["_source"]["resource_id"], {"resource_id": hit["_source"]["resource_id"]}),
+                                hit["inner_hits"]["fragments"]["hits"]["hits"]
+                            ),
+                            "path_ids": hit["_source"].get("path_ids", [])
+                        }
+                        for hit in page_hits
+                    ]
+                    r["bucket_count"] = int(search_result["aggregations"]["resource_count"]["value"])
 
             # === CAS 1 : Recherche simple sur ressources filtrée par collection ===
             elif no_highlight:
@@ -1512,20 +1593,7 @@ def register_search_endpoint(
                         "_source": ["resource_id"],
                         "collapse": {
                             "field": "resource_id",
-                            "inner_hits": {
-                                "name": "fragments",
-                                "size": 100,
-                                "sort": [{"_score": "desc"}],
-                                # 5 keys are used for fragments (highlight not linked to _source)
-                                "_source": [
-                                    "passage_id",
-                                    "title",
-                                    "level",
-                                    "ancestors",
-                                    "citeType"
-                                ],
-                                "highlight": HIGHLIGHT_CONFIG
-                            }
+                            "inner_hits": RESOURCE_INNER_HITS
                         },
                         "size": len(page_ids)
                     })
@@ -1572,35 +1640,7 @@ def register_search_endpoint(
                     if not inner_hits_list:
                         continue
 
-                    resource_metadata = rep_source.get("resource_metadata", {})
-                    temporal_metadata = rep_source.get("temporal", {})
-
-                    grouped_results.append({
-                        "resource_id": rep_source.get("resource_id"),
-                        **resource_metadata,
-                        "temporal": unflatten_dict({
-                            key.removeprefix("temporal."): value
-                            for key, value in temporal_metadata.items()
-                        }),
-                        "collection_ids": list({
-                            c.get("collection_id")
-                            for c in rep_source.get("collections", [])
-                            if c.get("collection_id")
-                        }),
-                        "hits": [
-                            {
-                                "passage_id": h["_source"].get("passage_id"),
-                                "title": h["_source"].get("title"),
-                                "level": h["_source"].get("level", 1),
-                                "ancestors": h["_source"].get("ancestors", []),
-                                "citeType": h["_source"].get("citeType"),
-                                "highlight": {
-                                    "content": h.get("highlight", {}).get("content") or []
-                                }
-                            }
-                            for h in inner_hits_list
-                        ]
-                    })
+                    grouped_results.append(resource_bucket(rep_source, inner_hits_list))
 
                 temporal_facets = extract_temporal_facets(
                     search_result["aggregations"],
