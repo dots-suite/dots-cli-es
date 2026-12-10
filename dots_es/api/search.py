@@ -19,6 +19,7 @@ from dots_es.api.temporal import (
 
 from dots_es.api.highlight_patterns import extract_highlight_patterns
 from dots_es.api.title_prefix import (
+    NOTICE_QUERY_NAME,
     UNIT_FACET_KEYS,
     browse_edit_units,
     browse_facet_counts,
@@ -27,6 +28,7 @@ from dots_es.api.title_prefix import (
     is_selected,
     scan,
     selected_ids,
+    sort_edit_units,
     title_prefix_fragments,
 )
 from dots_es.api.search_fields import (
@@ -1052,19 +1054,26 @@ def register_search_endpoint(
                                     }}, edit_by_cite_type, [key]
                                 )[key]
                     else:
-                        # The fragments of the query but the selections of the facets counted here
+                        # The fragments of the query but the selections of the facets counted here; a full-text
+                        # query tells, without scoring it, which fragments it finds in their own description
+                        notice_clauses = [{"constant_score": {
+                            "filter": {"bool": {"must": parse_query_param(query_param, "fragment_notice")}},
+                            "boost": 0,
+                            "_name": NOTICE_QUERY_NAME
+                        }}] if query_param and not prefix else []
                         candidates = prefix_fragments if prefix and query_param and not is_narrowed else scan(
                             current_app.elasticsearch, index, {"bool": {
                                 "must": body_query["query"]["bool"]["must"],
                                 "filter": [
                                     clause for clause in body_query["query"]["bool"]["filter"]
                                     if not any(clause is own for own in unit_clauses)
-                                ]
+                                ],
+                                "should": notice_clauses
                             }}
                         )
-                        groups = group_by_edit_unit(
+                        groups = sort_edit_units(group_by_edit_unit(
                             [fragment for fragment in candidates if is_selected(fragment, selections)], edit_by_cite_type
-                        )
+                        ), sort_criteriae)
                         page_groups = groups[(num_page - 1) * page_size: num_page * page_size]
                         group_count = len(groups)
                         unit_counts = count_units_by_facet(candidates, edit_by_cite_type, selections, UNIT_FACET_KEYS)
@@ -1169,11 +1178,13 @@ def register_search_endpoint(
                 }
 
                 if edit_by_cite_type:
-                    # A group: the passage read, and its matching children in "hits"
+                    # A group: the passage read, its score and where it is found, and its matching children in "hits"
                     r["buckets"] = [
                         {
                             **group_hit(group["unit"]),
                             "matched": group["matched"],
+                            "score": group.get("score"),
+                            "matchedIn": group.get("matchedIn"),
                             "hits": [group_hit(child) for child in group["children"]]
                         }
                         for group in page_groups

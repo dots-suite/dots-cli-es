@@ -167,7 +167,13 @@ Grouped, the `resources` and `collections` facets count passages read rather tha
 neither returned nor applied: the passages are listed whatever the types of their children. Other
 facets still count fragments.
 
-With a full-text `query`, `editByCiteType` groups its fragments the same way. `prefix` and
+With a full-text `query`, `editByCiteType` groups its fragments the same way. Each passage tells
+where it is found at best in `matchedIn`: `notice` (its own title or forms, the fields of a notice
+search of fragments), `children` (the title or forms of one of its children), `content` (the text
+only); its `score` sums the scores of its matching fragments (`null` without query). Without `sort`,
+the passages come by `matchedIn`, then by score, ties in corpus order; `sort=corpus_order` (or
+`-corpus_order`) restores the corpus order. A `sort` criterion is read on the passage itself, a title
+folded like the prefix search; a passage without its value comes last. `prefix` and
 `editByCiteType` are refused at resource scope (**HTTP 400**). Every matching fragment is read on each request: a one-letter query reads
 about 12,000 fragments of Ducange (about 1 s).
 
@@ -222,7 +228,7 @@ folded forms, as the index: case, accents and ligatures do not count.
 | `filters` | none | `field:value1\|value2,field2:value3` — one clause per comma, values within a field joined with `OR`. Each clause becomes a `query_string` restricted to that field. |
 | `page[number]` | `1` | Offset pagination. |
 | `page[size]` | `SEARCH_RESULT_PER_PAGE` (200) | From 1 to `MAX_PAGE_SIZE` (200); a value outside is brought back within these bounds. |
-| `sort` | `dublinCore.created` ascending, then `_score` descending (resource full text); `_score` elsewhere; `corpus_order` last | Comma-separated criteria; a `-` prefix means descending. Missing values sort last. |
+| `sort` | `dublinCore.created` ascending, then `_score` descending (resource full text); `_score` elsewhere, passages grouped by `editByCiteType` by `matchedIn` then by the sum of their fragments' scores; `corpus_order` last | Comma-separated criteria; a `-` prefix means descending. Missing values sort last. |
 
 <sup>*</sup> These two parameters exist mainly for the
 [dots-vue](https://github.com/dots-suite/dots-vue) front-end and the per-collection settings it

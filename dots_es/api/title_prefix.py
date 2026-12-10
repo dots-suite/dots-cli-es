@@ -89,12 +89,15 @@ def candidates_query(es, index: str, folded_query: str) -> dict | None:
 
 
 def scan(es, index: str, query: dict) -> list[dict]:
-    """Every fragment of the query, in corpus order, with its id."""
-    body = {"query": query, "_source": SCAN_SOURCE, "sort": SCAN_SORT, "size": SCAN_PAGE}
+    """Every fragment of the query, in corpus order, with its id, score and named queries matched."""
+    body = {"query": query, "_source": SCAN_SOURCE, "sort": SCAN_SORT, "size": SCAN_PAGE, "track_scores": True}
     found = []
     while True:
         hits = es.search(index=index, body=body)["hits"]["hits"]
-        found.extend({**hit["_source"], "_id": hit["_id"]} for hit in hits)
+        found.extend({
+            **hit["_source"], "_id": hit["_id"], "_score": hit.get("_score"),
+            "_matched_queries": hit.get("matched_queries") or []
+        } for hit in hits)
         if len(hits) < SCAN_PAGE:
             return found
         body["search_after"] = hits[-1]["sort"]
@@ -136,11 +139,20 @@ def edit_unit_of(fragment: dict, cite_types: list[str]) -> dict:
     return {"passage_id": fragment.get("passage_id"), "ancestors": ancestors}
 
 
+# Named query of a full-text search on the fragment's own description (title and forms)
+NOTICE_QUERY_NAME = "notice"
+
+# Where a passage read is found, best first: its own description, a child's, the text only
+MATCHED_IN = ("notice", "children", "content")
+
+
 def group_by_edit_unit(fragments: list[dict], cite_types: list[str]) -> list[dict]:
     """
     Fragments grouped under the passage they are read in, in corpus order (fragments sorted):
     [{ "unit": the passage (the matching fragment itself, or what its children know of it),
-       "matched": the passage itself matches, "children": the other matching fragments }]
+       "matched": the passage itself matches, "children": the other matching fragments,
+       "score": the sum of the scores of its matching fragments,
+       "matchedIn": where it is found at best (MATCHED_IN) }]
     """
     groups = {}
     for fragment in fragments:
@@ -150,13 +162,48 @@ def group_by_edit_unit(fragments: list[dict], cite_types: list[str]) -> list[dic
         if group is None:
             # Until the passage itself is met: what its child knows of it, and its child's place
             known = {key: fragment.get(key) for key in ("resource_id", "path_ids", "collection_facets", "corpus_order")}
-            group = groups[key] = {"unit": {**known, **unit}, "matched": False, "children": []}
-        if unit["passage_id"] == fragment.get("passage_id"):
+            group = groups[key] = {
+                "unit": {**known, **unit}, "matched": False, "children": [], "score": 0, "matchedIn": MATCHED_IN[-1]
+            }
+        group["score"] += fragment.get("_score") or 0
+        is_unit = unit["passage_id"] == fragment.get("passage_id")
+        if NOTICE_QUERY_NAME in (fragment.get("_matched_queries") or []):
+            found_in = MATCHED_IN[0] if is_unit else MATCHED_IN[1]
+            group["matchedIn"] = min(group["matchedIn"], found_in, key=MATCHED_IN.index)
+        if is_unit:
             group["unit"] = fragment
             group["matched"] = True
         else:
             group["children"].append(fragment)
     return list(groups.values())
+
+
+def unit_sort_value(unit: dict, field: str):
+    """Value of a passage read for an ES sort field, or None: its own field, the title folded."""
+    if field == "fragment_metadata.dublincore.title.sort":
+        title = unit.get("title") or (unit.get("fragment_metadata") or {}).get("dublincore", {}).get("title")
+        return fold_title(title) if isinstance(title, str) else None
+    value = unit
+    for part in field.removesuffix(".sort").split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def sort_edit_units(groups: list[dict], sort_criteria: list[dict]) -> list[dict]:
+    """
+    Passages read (group_by_edit_unit, in corpus order) by the sort criteria of the search
+    ([{es_field: {"order": ...}}], values missing last), else by where they are found (matchedIn),
+    then by score; ties keep corpus order.
+    """
+    if not sort_criteria:
+        return sorted(groups, key=lambda group: (MATCHED_IN.index(group["matchedIn"]), -group["score"]))
+    for criterion in reversed(sort_criteria):
+        [(field, options)] = criterion.items()
+        valued = [(unit_sort_value(group["unit"], field), group) for group in groups]
+        present = [pair for pair in valued if pair[0] is not None]
+        present.sort(key=lambda pair: pair[0], reverse=options.get("order") == "desc")
+        groups = [group for _, group in present] + [group for value, group in valued if value is None]
+    return groups
 
 
 def browse_edit_units(es, index: str, query: dict, cite_types: list[str], page: int, page_size: int) -> tuple[list[dict], int]:

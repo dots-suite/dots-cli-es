@@ -5,6 +5,7 @@ from dots_es.api.title_prefix import (
     count_units_by_facet,
     fold_title,
     group_by_edit_unit,
+    sort_edit_units,
     title_prefix_fragments,
 )
 
@@ -162,6 +163,62 @@ def test_a_fragment_without_an_edited_ancestor_is_its_own_group():
     [group] = group_by_edit_unit([orphan], ["entry"])
 
     assert (group["unit"]["passage_id"], group["matched"], group["children"]) == ("x-1", True, [])
+
+
+def scored(fragment, score):
+    return {**fragment, "_score": score}
+
+
+def unit_ids(groups):
+    return [g["unit"]["passage_id"] for g in groups]
+
+
+def by_notice(fragment):
+    return {**fragment, "_matched_queries": ["notice"]}
+
+
+def test_an_entry_scores_the_sum_of_its_matching_fragments():
+    [group] = group_by_edit_unit([scored(sub("feltrum-8", "feltrum"), 2.0), scored(sub("feltrum-9", "feltrum"), 5.0)], ["entry"])
+
+    assert group["score"] == 7.0
+
+
+@pytest.mark.parametrize("fragments, matched_in", [
+    ([entry("feu"), sub("feu-1", "feu")], "content"),
+    ([entry("feu"), by_notice(sub("feu-1", "feu"))], "children"),
+    ([by_notice(entry("feu")), by_notice(sub("feu-1", "feu"))], "notice"),
+])
+def test_an_entry_is_found_at_best_in_its_notice_then_its_children_then_the_text(fragments, matched_in):
+    [group] = group_by_edit_unit(fragments, ["entry"])
+
+    assert group["matchedIn"] == matched_in
+
+
+def test_without_sort_entries_go_by_where_they_are_found_then_score_ties_in_corpus_order():
+    groups = group_by_edit_unit([
+        scored(entry("a"), 9.0),
+        scored(entry("b"), 1.0), scored(by_notice(sub("b-1", "b")), 1.0),
+        scored(entry("c"), 3.0),
+        scored(by_notice(entry("d")), 1.0),
+        scored(entry("e"), 3.0),
+    ], ["entry"])
+
+    assert unit_ids(sort_edit_units(groups, [])) == ["d", "b", "a", "c", "e"]
+
+
+@pytest.mark.parametrize("order, expected", [("asc", ["a", "b", "c"]), ("desc", ["c", "b", "a"])])
+def test_entries_sorted_by_corpus_order(order, expected):
+    groups = group_by_edit_unit([scored(entry("a"), 1.0), scored(entry("b"), 9.0), scored(entry("c"), 5.0)], ["entry"])
+
+    assert unit_ids(sort_edit_units(groups, [{"corpus_order": {"order": order, "missing": "_last"}}])) == expected
+
+
+def test_entries_sorted_by_folded_title_missing_last():
+    untitled = {**entry("z"), "title": None}
+    groups = group_by_edit_unit([entry("Écu"), untitled, entry("abbas"), entry("FEUDUM")], ["entry"])
+    criterion = {"fragment_metadata.dublincore.title.sort": {"order": "desc", "missing": "_last"}}
+
+    assert unit_ids(sort_edit_units(groups, [criterion])) == ["FEUDUM", "Écu", "abbas", "z"]
 
 
 class BrowseEs:
